@@ -1,0 +1,239 @@
+:root {
+  color-scheme: dark;
+  --beam-x: 50%;
+  --ghost-x: 50%;
+  --ghost-heat: 0;
+  --ghost-opacity: 0;
+  font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  min-width: 320px;
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: #000;
+}
+
+.scene {
+  position: relative;
+  width: 100%;
+  min-height: 100svh;
+  overflow: hidden;
+  isolation: isolate;
+  background: #000;
+  transition: background-color 350ms ease;
+}
+
+.title {
+  position: absolute;
+  z-index: 4;
+  top: max(20px, env(safe-area-inset-top));
+  left: 20px;
+  margin: 0;
+  color: rgba(235, 231, 245, 0.58);
+  font-size: 0.82rem;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.beam {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  bottom: 0;
+  left: var(--beam-x);
+  width: min(48vw, 190px);
+  opacity: 0;
+  transform: translateX(-50%);
+  background: linear-gradient(
+    180deg,
+    rgba(198, 208, 255, 0.01) 0%,
+    rgba(174, 193, 255, 0.045) 34%,
+    rgba(178, 191, 255, 0.12) 76%,
+    rgba(177, 190, 255, 0.025) 100%
+  );
+  filter: blur(18px);
+  transition: left 700ms cubic-bezier(0.2, 0.7, 0.25, 1), opacity 450ms ease;
+  pointer-events: none;
+}
+
+.beam.is-visible {
+  opacity: 1;
+}
+
+.ghost {
+  position: absolute;
+  z-index: 2;
+  top: 48%;
+  left: var(--ghost-x);
+  width: clamp(94px, 30vw, 142px);
+  opacity: var(--ghost-opacity);
+  transform: translate(-50%, -50%);
+  filter:
+    drop-shadow(0 0 9px rgba(255, 75, 96, var(--ghost-heat)))
+    drop-shadow(0 0 30px rgba(255, 35, 67, var(--ghost-heat)));
+  transition:
+    left 850ms cubic-bezier(0.2, 0.7, 0.25, 1),
+    opacity 650ms ease,
+    filter 500ms ease;
+  pointer-events: none;
+}
+
+.ghost svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+
+.ghost-shape {
+  fill: #e7e6ed;
+  stroke: rgba(255, 255, 255, 0.32);
+  stroke-width: 2;
+  transition: fill 500ms ease;
+}
+
+.ghost.is-hot .ghost-shape {
+  fill: #ff9aa6;
+}
+
+.eye {
+  fill: #11111b;
+}
+
+.message {
+  position: absolute;
+  z-index: 3;
+  right: 18px;
+  bottom: max(42px, env(safe-area-inset-bottom));
+  left: 18px;
+  min-height: 1.5em;
+  margin: 0;
+  color: rgba(244, 241, 250, 0.86);
+  font-size: clamp(1rem, 4vw, 1.2rem);
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  line-height: 1.45;
+  text-align: center;
+  text-shadow: 0 0 18px rgba(206, 210, 255, 0.4);
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 400ms ease, transform 400ms ease;
+  pointer-events: none;
+}
+
+.message.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.rings {
+  position: absolute;
+  z-index: 1;
+  top: 48%;
+  left: var(--ghost-x);
+  width: 34px;
+  aspect-ratio: 1;
+  opacity: 0;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.rings span {
+  position: absolute;
+  inset: 0;
+  border: 1px solid rgba(255, 187, 198, 0.8);
+  border-radius: 50%;
+  opacity: 0;
+}
+
+.rings.is-active span {
+  animation: expand-ring 1.65s ease-out infinite;
+}
+
+.rings.is-active span:nth-child(2) {
+  animation-delay: 550ms;
+}
+
+.rings.is-active span:nth-child(3) {
+  animation-delay: 1100ms;
+}
+
+@keyframes expand-ring {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.6);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(8);
+  }
+}
+
+.offline {
+  position: absolute;
+  z-index: 10;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 28px;
+  background: #76777d;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 300ms ease, visibility 300ms ease;
+}
+
+.offline p {
+  max-width: 18em;
+  margin: 0;
+  color: #fff;
+  font-size: clamp(1rem, 5vw, 1.35rem);
+  text-align: center;
+  line-height: 1.5;
+}
+
+.scene.is-offline .offline {
+  opacity: 1;
+  visibility: visible;
+}
+
+.scene.is-offline .beam,
+.scene.is-offline .ghost,
+.scene.is-offline .message {
+  visibility: hidden;
+}
+
+@media (max-width: 420px) {
+  .title {
+    left: 16px;
+    font-size: 0.75rem;
+  }
+
+  .ghost {
+    top: 46%;
+  }
+
+  .rings {
+    top: 46%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
