@@ -29,3 +29,4 @@ Problem: My phone could connect to the ESP32 WiFi (HauntedGhost), but the page o
 Cause: The ESP32 couldn't find the page files. Uploading the code does not upload the data folder (HTML, CSS, JS).
 
 Fix: I ran Build Filesystem Image and then Upload Filesystem Image in PlatformIO to put the files onto the ESP32. The page now loads on my phone.
+

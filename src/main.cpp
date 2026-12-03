@@ -34,6 +34,8 @@ constexpr float MAX_GAME_GAP_CM = MAX_HAND_DISTANCE_CM - MIN_GHOST_DISTANCE_CM;
 constexpr float SOUND_SPEED_CM_PER_MICROSECOND = 0.0343f;
 
 constexpr unsigned long SENSOR_INTERVAL_MS = 100;
+constexpr unsigned long STATUS_INTERVAL_MS = 200;
+constexpr unsigned long DISTANCE_LOG_INTERVAL_MS = 1000;
 constexpr unsigned long ECHO_TIMEOUT_US = 30000;
 constexpr unsigned long INTRO_DURATION_MS = 2000;
 constexpr unsigned long CAUGHT_HOLD_MS = 2000;
@@ -45,9 +47,19 @@ constexpr unsigned long CLOSE_BEEP_INTERVAL_MS = 100;
 constexpr unsigned long FAR_BEEP_INTERVAL_MS = 1000;
 constexpr unsigned long CLOSE_BEEP_FREQUENCY_HZ = 1200;
 constexpr unsigned long FAR_BEEP_FREQUENCY_HZ = 300;
+constexpr unsigned long TUNE_NOTE_GAP_MS = 35;
+constexpr unsigned long TAUNT_NOTE_GAP_MS = 90;
+constexpr unsigned long CAUGHT_LED_STEP_MS = 180;
 
 const char *const WIFI_NAME = "HauntedGhost";
 const char *const WIFI_PASSWORD = "ghost1234";
+
+const unsigned int VICTORY_NOTES[] = {523, 659, 784, 1047};
+const unsigned int VICTORY_NOTE_LENGTHS_MS[] = {120, 120, 150, 260};
+const unsigned int NEW_GAME_NOTES[] = {880, 660, 880};
+const unsigned int NEW_GAME_NOTE_LENGTHS_MS[] = {100, 100, 180};
+const unsigned int TAUNT_NOTES[] = {300, 300, 300};
+const unsigned int TAUNT_NOTE_LENGTHS_MS[] = {120, 120, 120};
 
 AsyncWebServer server(80);
 AsyncWebSocket websocket("/ws");
@@ -59,7 +71,15 @@ enum class GamePhase {
   PostCatch
 };
 
+enum class SoundSequence {
+  None,
+  Victory,
+  NewGame,
+  Taunt
+};
+
 GamePhase phase = GamePhase::WaitingForHand;
+SoundSequence soundSequence = SoundSequence::None;
 float lastGoodHandCm = 0.0f;
 float currentGapCm = 0.0f;
 float ghostSpotCm = 25.0f;
@@ -75,12 +95,23 @@ unsigned long nextBeepAt = 0;
 unsigned long beepStartedAt = 0;
 unsigned long nextWifiBlinkAt = 0;
 unsigned long nextWifiRetryAt = 0;
+unsigned long soundStepAt = 0;
+unsigned long lastDistanceLogAt = 0;
+unsigned long nextCaughtLedStepAt = 0;
+size_t soundNoteIndex = 0;
+uint8_t caughtBlinksCompleted = 0;
 bool beepIsOn = false;
 bool wifiBlinkIsOn = false;
+bool soundNoteIsOn = false;
+bool caughtBlinkIsActive = false;
+bool caughtLedIsOn = false;
 bool postCatchPromptSent = false;
 bool accessPointReady = false;
 bool webServerStarted = false;
 bool littleFsReady = false;
+volatile bool pendingTauntCommand = false;
+volatile bool pendingNewGameCommand = false;
+volatile float pendingTauntSpotCm = 0.0f;
 
 // Set all three colour channels together so colours are easy to read in the game logic.
 void setLed(bool red, bool green, bool blue) {
@@ -145,47 +176,93 @@ float chooseGhostSpot() {
   return static_cast<float>(random(minTenths, maxTenths)) / 10.0f;
 }
 
-// These short tunes use only tone() and noTone(), as required for the buzzer.
-void playVictoryTune() {
-  const unsigned int notes[] = {523, 659, 784, 1047};
-  const unsigned int noteLengths[] = {120, 120, 150, 260};
-  for (size_t i = 0; i < 4; ++i) {
-    tone(BUZZER_PIN, notes[i]);
-    delay(noteLengths[i]);
-    noTone(BUZZER_PIN);
-    delay(35);
-  }
-}
-
-void blinkCaughtLed() {
-  for (uint8_t blink = 0; blink < 3; ++blink) {
-    setLed(true, false, false);
-    delay(180);
-    setLed(false, false, false);
-    delay(180);
-  }
-}
-
-void playNewGameTune() {
-  const unsigned int notes[] = {880, 660, 880};
-  const unsigned int noteLengths[] = {100, 100, 180};
-  for (size_t i = 0; i < 3; ++i) {
-    tone(BUZZER_PIN, notes[i]);
-    delay(noteLengths[i]);
-    noTone(BUZZER_PIN);
-    delay(35);
-  }
-}
-
-void playTauntBeep() {
-  for (uint8_t beep = 0; beep < 3; ++beep) {
+// Start a tune without waiting, so the status heartbeat can keep running.
+void beginSoundSequence(SoundSequence sequence) {
+  silenceBuzzer();
+  soundSequence = sequence;
+  soundNoteIndex = 0;
+  soundNoteIsOn = false;
+  soundStepAt = millis();
+  if (sequence == SoundSequence::Taunt) {
     setLed(false, true, false);
-    tone(BUZZER_PIN, FAR_BEEP_FREQUENCY_HZ);
-    delay(120);
-    noTone(BUZZER_PIN);
-    setLed(false, false, false);
-    delay(90);
   }
+}
+
+void serviceSoundSequence(unsigned long now) {
+  const unsigned int *notes = nullptr;
+  const unsigned int *noteLengths = nullptr;
+  size_t noteCount = 0;
+  unsigned long noteGap = TUNE_NOTE_GAP_MS;
+
+  switch (soundSequence) {
+    case SoundSequence::Victory:
+      notes = VICTORY_NOTES;
+      noteLengths = VICTORY_NOTE_LENGTHS_MS;
+      noteCount = sizeof(VICTORY_NOTES) / sizeof(VICTORY_NOTES[0]);
+      break;
+    case SoundSequence::NewGame:
+      notes = NEW_GAME_NOTES;
+      noteLengths = NEW_GAME_NOTE_LENGTHS_MS;
+      noteCount = sizeof(NEW_GAME_NOTES) / sizeof(NEW_GAME_NOTES[0]);
+      break;
+    case SoundSequence::Taunt:
+      notes = TAUNT_NOTES;
+      noteLengths = TAUNT_NOTE_LENGTHS_MS;
+      noteCount = sizeof(TAUNT_NOTES) / sizeof(TAUNT_NOTES[0]);
+      noteGap = TAUNT_NOTE_GAP_MS;
+      setLed(false, true, false);
+      break;
+    case SoundSequence::None:
+      return;
+  }
+
+  if (soundNoteIsOn) {
+    if (now >= soundStepAt) {
+      noTone(BUZZER_PIN);
+      soundNoteIsOn = false;
+      soundStepAt = now + noteGap;
+    }
+    return;
+  }
+
+  if (now < soundStepAt) {
+    return;
+  }
+  if (soundNoteIndex >= noteCount) {
+    soundSequence = SoundSequence::None;
+    return;
+  }
+
+  tone(BUZZER_PIN, notes[soundNoteIndex]);
+  soundStepAt = now + noteLengths[soundNoteIndex];
+  ++soundNoteIndex;
+  soundNoteIsOn = true;
+}
+
+// Blink the red LED over several loop turns instead of pausing the whole program.
+void startCaughtLedBlink() {
+  caughtBlinkIsActive = true;
+  caughtLedIsOn = true;
+  caughtBlinksCompleted = 0;
+  nextCaughtLedStepAt = millis() + CAUGHT_LED_STEP_MS;
+  setLed(true, false, false);
+}
+
+void serviceCaughtLedBlink(unsigned long now) {
+  if (!caughtBlinkIsActive || now < nextCaughtLedStepAt) {
+    return;
+  }
+
+  caughtLedIsOn = !caughtLedIsOn;
+  setLed(caughtLedIsOn, false, false);
+  if (!caughtLedIsOn) {
+    ++caughtBlinksCompleted;
+    if (caughtBlinksCompleted >= 3) {
+      caughtBlinkIsActive = false;
+      return;
+    }
+  }
+  nextCaughtLedStepAt = now + CAUGHT_LED_STEP_MS;
 }
 
 void resetPlayingState() {
@@ -200,27 +277,53 @@ void resetPlayingState() {
 
 // Browser commands are small text messages; taunt includes the page's new ghost spot.
 void handleSocketMessage(const String &message) {
-  if (message.startsWith("taunt:") && phase == GamePhase::Playing) {
+  if (message.startsWith("taunt:")) {
     const float requestedSpot = message.substring(6).toFloat();
     if (requestedSpot >= MIN_GHOST_DISTANCE_CM &&
         requestedSpot <= MAX_GHOST_DISTANCE_CM) {
-      ghostSpotCm = requestedSpot;
-      caughtStartedAt = 0;
-      haveCurrentGap = false;
-      playTauntBeep();
-      nextBeepAt = millis() + FAR_BEEP_INTERVAL_MS;
-      sendEvent("taunt");
-      sendStateTo(nullptr);
+      pendingTauntSpotCm = requestedSpot;
+      pendingTauntCommand = true;
     }
     return;
   }
 
-  if (message == "new_game" && phase == GamePhase::PostCatch) {
-    playNewGameTune();
-    ghostSpotCm = chooseGhostSpot();
-    resetPlayingState();
-    sendEvent("playing");
-    sendStateTo(nullptr);
+  if (message == "new_game") {
+    pendingNewGameCommand = true;
+  }
+}
+
+// Handle browser requests in loop(), not inside the networking callback.
+void servicePendingCommands() {
+  if (soundSequence != SoundSequence::None) {
+    return;
+  }
+
+  if (pendingTauntCommand) {
+    const float requestedSpot = pendingTauntSpotCm;
+    pendingTauntCommand = false;
+    if (phase == GamePhase::Playing &&
+        requestedSpot >= MIN_GHOST_DISTANCE_CM &&
+        requestedSpot <= MAX_GHOST_DISTANCE_CM) {
+      ghostSpotCm = requestedSpot;
+      caughtStartedAt = 0;
+      haveCurrentGap = false;
+      silenceBuzzer();
+      beginSoundSequence(SoundSequence::Taunt);
+      nextBeepAt = millis() + FAR_BEEP_INTERVAL_MS;
+      sendEvent("taunt");
+      sendStateTo(nullptr);
+    }
+  }
+
+  if (pendingNewGameCommand) {
+    pendingNewGameCommand = false;
+    if (phase == GamePhase::PostCatch) {
+      ghostSpotCm = chooseGhostSpot();
+      resetPlayingState();
+      beginSoundSequence(SoundSequence::NewGame);
+      sendEvent("playing");
+      sendStateTo(nullptr);
+    }
   }
 }
 
@@ -229,7 +332,13 @@ void onWebSocketEvent(AsyncWebSocket *socket, AsyncWebSocketClient *client,
                       size_t length) {
   (void)socket;
   if (type == WS_EVT_CONNECT) {
+    Serial.println("WebSocket client connected.");
     sendStateTo(client);
+    return;
+  }
+
+  if (type == WS_EVT_DISCONNECT) {
+    Serial.println("WebSocket client disconnected.");
     return;
   }
 
@@ -311,6 +420,17 @@ float readDistanceCm() {
 // This state machine moves through waiting, introduction, play, and post-catch.
 void readSensorAndUpdateGame(unsigned long now) {
   const float measuredDistance = readDistanceCm();
+  if (now - lastDistanceLogAt >= DISTANCE_LOG_INTERVAL_MS) {
+    lastDistanceLogAt = now;
+    Serial.print("Distance: ");
+    if (measuredDistance < 0.0f) {
+      Serial.println("no echo");
+    } else {
+      Serial.print(measuredDistance, 1);
+      Serial.println(" cm");
+    }
+  }
+
   currentReadingValid = measuredDistance >= MIN_HAND_DISTANCE_CM &&
                         measuredDistance <= MAX_HAND_DISTANCE_CM;
 
@@ -341,9 +461,12 @@ void readSensorAndUpdateGame(unsigned long now) {
       currentGapCm = 0.0f;
       haveCurrentGap = false;
       caughtStartedAt = 0;
-      silenceBuzzer();
-      setLed(false, false, false);
-      sendStateTo(nullptr);
+      if (soundSequence == SoundSequence::None) {
+        silenceBuzzer();
+      }
+      if (soundSequence != SoundSequence::Taunt) {
+        setLed(false, false, false);
+      }
       return;
     }
 
@@ -354,10 +477,9 @@ void readSensorAndUpdateGame(unsigned long now) {
         caughtStartedAt = now;
       } else if (now - caughtStartedAt >= CAUGHT_HOLD_MS) {
         silenceBuzzer();
-        setLed(false, false, false);
         sendEvent("caught");
-        playVictoryTune();
-        blinkCaughtLed();
+        beginSoundSequence(SoundSequence::Victory);
+        startCaughtLedBlink();
         phase = GamePhase::PostCatch;
         phaseStartedAt = millis();
         noHandStartedAt = 0;
@@ -365,14 +487,12 @@ void readSensorAndUpdateGame(unsigned long now) {
         currentReadingValid = false;
         haveCurrentGap = false;
         sendEvent("caught_ready");
-        sendStateTo(nullptr);
         return;
       }
     } else {
       caughtStartedAt = 0;
     }
 
-    sendStateTo(nullptr);
     return;
   }
 
@@ -393,12 +513,19 @@ void readSensorAndUpdateGame(unsigned long now) {
         sendEvent("game_stops");
       }
     }
-    sendStateTo(nullptr);
   }
 }
 
 void updatePlayingIndicators(unsigned long now) {
-  if (phase != GamePhase::Playing || !currentReadingValid || !haveCurrentGap) {
+  if (phase != GamePhase::Playing) {
+    return;
+  }
+  if (soundSequence == SoundSequence::Taunt) {
+    setLed(false, true, false);
+    return;
+  }
+  if (soundSequence != SoundSequence::None ||
+      !currentReadingValid || !haveCurrentGap) {
     return;
   }
 
@@ -452,6 +579,10 @@ void setup() {
   setLed(false, false, false);
   silenceBuzzer();
 
+  tone(BUZZER_PIN, 1000);  // Startup test beep confirms the buzzer wiring.
+  delay(300);
+  noTone(BUZZER_PIN);
+
   randomSeed(esp_random());
   littleFsReady = LittleFS.begin(true);
   if (!littleFsReady) {
@@ -465,22 +596,27 @@ void setup() {
 void loop() {
   const unsigned long now = millis();
   updateWifiRetry(now);
+  servicePendingCommands();
 
   if (accessPointReady && now - lastSensorReadAt >= SENSOR_INTERVAL_MS) {
     lastSensorReadAt = now;
     readSensorAndUpdateGame(now);
-    lastStateSentAt = now;
   }
 
-  if (phase == GamePhase::Playing) {
-    updatePlayingIndicators(now);
-  } else if (!accessPointReady) {
+  const unsigned long currentTime = millis();
+  serviceSoundSequence(currentTime);
+  serviceCaughtLedBlink(currentTime);
+  updatePlayingIndicators(currentTime);
+
+  if (!accessPointReady) {
     silenceBuzzer();
   }
 
-  if (accessPointReady && now - lastStateSentAt >= SENSOR_INTERVAL_MS) {
+  // Keep the browser heartbeat flowing even when no hand is present or a tune is playing.
+  if (accessPointReady &&
+      currentTime - lastStateSentAt >= STATUS_INTERVAL_MS) {
+    lastStateSentAt = currentTime;
     sendStateTo(nullptr);
-    lastStateSentAt = now;
   }
   websocket.cleanupClients();
 }

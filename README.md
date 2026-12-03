@@ -41,7 +41,7 @@ Each GPIO has only one part connected to it. GPIO 2 and GPIO 15 are ESP32 boot-c
 3. Use the PlatformIO **Upload** arrow in the bottom toolbar to compile and upload the firmware.
 4. In the PlatformIO sidebar, open **Project Tasks → esp32dev → Platform → Build Filesystem Image**.
 5. After that finishes, select **Upload Filesystem Image** in the same PlatformIO sidebar. This uploads `data/index.html`, `data/style.css`, and `data/script.js` to LittleFS.
-6. Open the Serial Monitor at 115200 baud. The board prints the page address, normally `http://192.168.4.1`.
+6. Open the Serial Monitor at 115200 baud. The board prints the page address, normally `http://192.168.4.1`, logs WebSocket client connections/disconnections, and prints a distance reading once per second.
 
 Upload both the firmware and the filesystem image. Uploading only the firmware leaves the web page files off the ESP32.
 

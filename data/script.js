@@ -187,8 +187,7 @@ function markConnected() {
 
 function connect() {
   window.clearTimeout(reconnectTimer);
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+  socket = new WebSocket(`ws://${window.location.host}/ws`);
 
   socket.addEventListener("open", markConnected);
   socket.addEventListener("message", (event) => {
