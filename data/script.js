@@ -8,7 +8,7 @@ const CLOSE_GHOST_GAP_CM = 5;
 const ROUND_LENGTH_MS = 10000;
 const CONNECTION_TIMEOUT_MS = 3000;
 const MESSAGE_DURATION_MS = 2200;
-const RECONNECT_DELAY_MS = 1200;
+const RECONNECT_DELAY_MS = 2000;
 
 const scene = document.getElementById("scene");
 const beam = document.getElementById("beam");
@@ -178,31 +178,50 @@ function handleEvent(name) {
   }
 }
 
-function scheduleDisconnectTimer() {
+// The board sends a state message every 200 ms. If no message of any kind
+// arrives for 3 seconds, show the disconnected notice and start a new socket.
+function resetDisconnectTimer() {
   window.clearTimeout(connectionWatchdog);
   connectionWatchdog = window.setTimeout(() => {
-    connectionWatchdog = null;
     scene.classList.add("is-offline");
-    if (socket && socket.readyState !== WebSocket.CLOSED) {
-      socket.close();
-    }
+    scheduleReconnect();
   }, CONNECTION_TIMEOUT_MS);
 }
 
-function receivedMessage() {
-  scene.classList.remove("is-offline");
-  scheduleDisconnectTimer();
+function scheduleReconnect() {
+  window.clearTimeout(reconnectTimer);
+  reconnectTimer = window.setTimeout(connect, RECONNECT_DELAY_MS);
+}
+
+// Detach the old socket's handlers first, so that a late close or error
+// from it can never close the new socket or start a second reconnect.
+function closeOldSocket() {
+  if (!socket) {
+    return;
+  }
+  const oldSocket = socket;
+  socket = null;
+  oldSocket.onmessage = null;
+  oldSocket.onclose = null;
+  oldSocket.onerror = null;
+  if (oldSocket.readyState === WebSocket.CONNECTING ||
+      oldSocket.readyState === WebSocket.OPEN) {
+    oldSocket.close();
+  }
 }
 
 function connect() {
   window.clearTimeout(reconnectTimer);
-  if (connectionWatchdog === null) {
-    scheduleDisconnectTimer();
-  }
-  socket = new WebSocket("ws://" + location.host + "/ws");
+  closeOldSocket();
+  resetDisconnectTimer();
 
-  socket.addEventListener("message", (event) => {
-    receivedMessage();
+  const newSocket = new WebSocket("ws://" + location.host + "/ws");
+  socket = newSocket;
+
+  newSocket.onmessage = (event) => {
+    // Every message proves the detector is alive, so reset the timer first.
+    resetDisconnectTimer();
+    scene.classList.remove("is-offline");
     try {
       const data = JSON.parse(event.data);
       if (data.type === "state") {
@@ -213,19 +232,19 @@ function connect() {
     } catch (error) {
       console.error("Could not read a message from the detector:", error);
     }
-  });
-  socket.addEventListener("close", () => {
-    if (connectionWatchdog === null) {
-      scheduleDisconnectTimer();
+  };
+  newSocket.onclose = () => {
+    if (socket !== newSocket) {
+      return;
     }
-    reconnectTimer = window.setTimeout(connect, RECONNECT_DELAY_MS);
-  });
-  socket.addEventListener("error", () => {
-    socket.close();
-  });
+    socket = null;
+    scheduleReconnect();
+  };
+  newSocket.onerror = () => {
+    // The browser fires close after error; onclose starts the reconnect.
+    newSocket.close();
+  };
 }
 
 setGhostSpot(ghostSpot);
-connectionWatchdog = null;
-scheduleDisconnectTimer();
 connect();

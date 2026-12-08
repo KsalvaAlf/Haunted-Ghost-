@@ -5,10 +5,12 @@
   - ESP32 3.3V -> far-right + rail; ESP32 GND -> far-right - rail
   - HC-SR04: Vcc -> + rail, Gnd -> - rail, Trig -> GPIO 13, Echo -> GPIO 14
   - AM312 motion sensor: VCC -> + rail, GND -> - rail, OUT -> GPIO 33
-  - Passive buzzer module: S -> GPIO 2, middle -> + rail, minus -> - rail
+  - 2-leg buzzer (no module, no middle pin): + leg -> GPIO 27, other leg -> - rail.
+    GPIO 27 drives the buzzer directly. On the Freenove WROVER board, GPIO 27 is
+    also the camera's SIOC line; the camera is never initialized, so it stays idle.
   - Common-cathode RGB LED: Red -> GPIO 32, Green -> GPIO 12, Blue -> GPIO 15
     One 220 ohm resistor connects the LED's longest/common leg to the - rail.
-  - The camera is attached but is not used by this project.
+  - The camera is attached but is not used by this project; nothing initializes it.
 
   Game flow:
   - The game starts when the motion sensor confirms a person.
@@ -21,12 +23,13 @@
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <math.h>
+#include <esp_arduino_version.h>
 
 // Keep every hardware pin and game threshold together for easy adjustment.
 constexpr uint8_t TRIG_PIN = 13;
 constexpr uint8_t ECHO_PIN = 14;
 constexpr uint8_t MOTION_PIN = 33;
-constexpr uint8_t BUZZER_PIN = 2;
+constexpr uint8_t BUZZER_PIN = 27;
 constexpr uint8_t RED_LED_PIN = 32;
 constexpr uint8_t GREEN_LED_PIN = 12;
 constexpr uint8_t BLUE_LED_PIN = 15;
@@ -47,6 +50,8 @@ constexpr unsigned long SENSOR_INTERVAL_MS = 100;
 constexpr unsigned long STATUS_INTERVAL_MS = 200;
 constexpr unsigned long SERIAL_STATUS_INTERVAL_MS = 500;
 constexpr unsigned long ECHO_TIMEOUT_US = 30000;
+constexpr size_t SERIAL_TX_BUFFER_BYTES = 1024;
+constexpr int SERIAL_STATUS_LINE_BYTES = 128;
 constexpr unsigned long INTRO_DURATION_MS = 2000;
 constexpr unsigned long CAUGHT_HOLD_MS = 2000;
 constexpr unsigned long MOTION_CONFIRM_HIGH_MS = 200;
@@ -55,6 +60,11 @@ constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 constexpr unsigned long WIFI_BLINK_INTERVAL_MS = 300;
 constexpr unsigned long STARTUP_TEST_STEP_MS = 300;
 constexpr unsigned long STARTUP_BEEP_FREQUENCY_HZ = 1000;
+constexpr uint8_t BUZZER_LEDC_CHANNEL = 0;
+constexpr uint8_t BUZZER_LEDC_RESOLUTION_BITS = 10;
+constexpr unsigned long BUZZER_TEST_A_MS = 500;
+constexpr unsigned long BUZZER_TEST_B_MS = 500;
+constexpr unsigned long BUZZER_TEST_B_HALF_PERIOD_US = 500;  // 1000 Hz square wave
 constexpr unsigned long BEEP_ON_DURATION_MS = 55;
 constexpr unsigned long CLOSE_BEEP_INTERVAL_MS = 100;
 constexpr unsigned long FAR_BEEP_INTERVAL_MS = 1000;
@@ -140,8 +150,65 @@ void setLed(bool red, bool green, bool blue) {
   digitalWrite(BLUE_LED_PIN, blue ? HIGH : LOW);
 }
 
+// Buzzer driver. The installed core is Arduino-ESP32 2.0.17. Its tone()/noTone()
+// touch the LEDC hardware before it is set up ("LEDC is not initialized"), so the
+// buzzer uses the LEDC API of the core directly: set up once, then only change
+// the frequency or the duty. Start and stop do nothing if the state is already right.
+bool buzzerReady = false;
+bool buzzerSounding = false;
+unsigned int buzzerFrequencyHz = 0;
+
+void buzzerBegin() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  buzzerReady = ledcAttach(BUZZER_PIN, STARTUP_BEEP_FREQUENCY_HZ,
+                           BUZZER_LEDC_RESOLUTION_BITS);
+  if (buzzerReady) {
+    ledcWrite(BUZZER_PIN, 0);
+  }
+#else
+  buzzerReady = ledcSetup(BUZZER_LEDC_CHANNEL, STARTUP_BEEP_FREQUENCY_HZ,
+                          BUZZER_LEDC_RESOLUTION_BITS) != 0;
+  if (buzzerReady) {
+    ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CHANNEL);
+    ledcWrite(BUZZER_LEDC_CHANNEL, 0);
+  }
+#endif
+  if (!buzzerReady) {
+    Serial.println("ERROR: buzzer LEDC setup failed.");
+  }
+}
+
+void buzzerStart(unsigned int frequencyHz) {
+  if (!buzzerReady || frequencyHz == 0) {
+    return;
+  }
+  if (buzzerSounding && frequencyHz == buzzerFrequencyHz) {
+    return;
+  }
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(BUZZER_PIN, frequencyHz);
+#else
+  ledcWriteTone(BUZZER_LEDC_CHANNEL, frequencyHz);
+#endif
+  buzzerSounding = true;
+  buzzerFrequencyHz = frequencyHz;
+}
+
+void buzzerStop() {
+  if (!buzzerReady || !buzzerSounding) {
+    return;
+  }
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(BUZZER_PIN, 0);
+#else
+  ledcWrite(BUZZER_LEDC_CHANNEL, 0);
+#endif
+  buzzerSounding = false;
+  buzzerFrequencyHz = 0;
+}
+
 void silenceBuzzer() {
-  noTone(BUZZER_PIN);
+  buzzerStop();
   beepIsOn = false;
 }
 
@@ -266,7 +333,7 @@ void serviceSoundSequence(unsigned long now) {
 
   if (soundNoteIsOn) {
     if (now >= soundStepAt) {
-      noTone(BUZZER_PIN);
+      buzzerStop();
       soundNoteIsOn = false;
       soundStepAt = now + noteGap;
     }
@@ -281,7 +348,7 @@ void serviceSoundSequence(unsigned long now) {
     return;
   }
 
-  tone(BUZZER_PIN, notes[soundNoteIndex]);
+  buzzerStart(notes[soundNoteIndex]);
   soundStepAt = now + noteLengths[soundNoteIndex];
   ++soundNoteIndex;
   soundNoteIsOn = true;
@@ -393,13 +460,13 @@ void onWebSocketEvent(AsyncWebSocket *socket, AsyncWebSocketClient *client,
                       size_t length) {
   (void)socket;
   if (type == WS_EVT_CONNECT) {
-    Serial.println("WebSocket client connected.");
+    Serial.println("WS client connected");
     sendStateTo(client);
     return;
   }
 
   if (type == WS_EVT_DISCONNECT) {
-    Serial.println("WebSocket client disconnected.");
+    Serial.println("WS client disconnected");
     return;
   }
 
@@ -463,15 +530,34 @@ bool startAccessPoint() {
   return false;
 }
 
+// Buzzer test without LEDC: it must run before buzzerBegin() gives the pin to LEDC.
+// Test A holds the pin HIGH (an active buzzer beeps, a passive one only clicks).
+// Test B makes a 1000 Hz square wave by hand (a passive buzzer beeps).
+void runBuzzerHardwareTest() {
+  Serial.println("Buzzer test A");
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(BUZZER_TEST_A_MS);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  Serial.println("Buzzer test B");
+  const unsigned long startedAt = millis();
+  while (millis() - startedAt < BUZZER_TEST_B_MS) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delayMicroseconds(BUZZER_TEST_B_HALF_PERIOD_US);
+    digitalWrite(BUZZER_PIN, LOW);
+    delayMicroseconds(BUZZER_TEST_B_HALF_PERIOD_US);
+  }
+}
+
 // Startup test: one beep, then red, green and blue, so every output can be checked.
 void runStartupTest() {
   Serial.println("Startup test: beep, then red, green, blue.");
   Serial.print("Beep start: startup test, ");
   Serial.print(STARTUP_BEEP_FREQUENCY_HZ);
   Serial.println(" Hz");
-  tone(BUZZER_PIN, STARTUP_BEEP_FREQUENCY_HZ);
+  buzzerStart(STARTUP_BEEP_FREQUENCY_HZ);
   delay(STARTUP_TEST_STEP_MS);
-  noTone(BUZZER_PIN);
+  buzzerStop();
 
   setLed(true, false, false);
   delay(STARTUP_TEST_STEP_MS);
@@ -640,7 +726,7 @@ void updatePlayingIndicators(unsigned long now) {
     silenceBuzzer();
   }
   if (!beepIsOn && now >= nextBeepAt) {
-    tone(BUZZER_PIN, frequency);
+    buzzerStart(frequency);
     beepIsOn = true;
     beepStartedAt = now;
     nextBeepAt = now + beepInterval;
@@ -656,6 +742,11 @@ void printSerialStatus(unsigned long now) {
     return;
   }
   lastSerialStatusAt = now;
+
+  // Skip this status line if the buffer is nearly full, so printing never waits.
+  if (Serial.availableForWrite() < SERIAL_STATUS_LINE_BYTES) {
+    return;
+  }
 
   Serial.print("Motion: ");
   Serial.print(personPresent ? "yes" : "no");
@@ -703,6 +794,9 @@ void updateWifiRetry(unsigned long now) {
 }
 
 void setup() {
+  // A large transmit buffer lets Serial.print() return at once instead of
+  // waiting for the UART; it must be set before Serial.begin().
+  Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);
   Serial.begin(115200);
 
   pinMode(TRIG_PIN, OUTPUT);
@@ -712,9 +806,11 @@ void setup() {
   pinMode(RED_LED_PIN, OUTPUT);
   pinMode(GREEN_LED_PIN, OUTPUT);
   pinMode(BLUE_LED_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
   setLed(false, false, false);
-  silenceBuzzer();
 
+  runBuzzerHardwareTest();
+  buzzerBegin();
   runStartupTest();
 
   motionPinWasHigh = digitalRead(MOTION_PIN) == HIGH;
@@ -751,11 +847,15 @@ void loop() {
     silenceBuzzer();
   }
 
-  // Keep the browser heartbeat flowing even when no hand is present or a tune is playing.
+  // Send the state to all browsers every 200 ms, even when no hand is present or
+  // a tune is playing. If a slow phone still has a full queue, skip this one
+  // message: the library would otherwise drop that phone's connection.
   if (accessPointReady &&
       currentTime - lastStateSentAt >= STATUS_INTERVAL_MS) {
     lastStateSentAt = currentTime;
-    sendStateTo(nullptr);
+    if (websocket.count() > 0 && websocket.availableForWriteAll()) {
+      sendStateTo(nullptr);
+    }
   }
   websocket.cleanupClients();
 }
