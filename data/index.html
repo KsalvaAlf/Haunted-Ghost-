@@ -13,12 +13,12 @@
     <button class="mute" id="mute" type="button" aria-label="Mute music">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="wave" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/><path class="slash" d="M16 9l6 6M22 9l-6 6"/></svg>
     </button>
+    <p class="sound-hint" id="sound-hint">🔇 tap for sound</p>
 
     <section class="screen is-active" id="home">
       <h1 class="home-title">Haunted Ghost</h1>
       <div class="ghost glow float"><img src="/ghost.svg" alt=""></div>
       <h2 class="msg">Is anyone there…?</h2>
-      <button class="start" id="start" type="button">Tap to start</button>
     </section>
 
     <section class="screen" id="intro">
@@ -33,11 +33,19 @@
       <div class="signal" id="signal">
         <p class="signal-name">GHOST SIGNAL</p>
         <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i></div>
-        <p class="heat" id="heat">Cold</p>
+        <p class="heat swap" id="heat"><span>Cold</span><span class="hot">Hot!</span><span class="is-on wait">Waiting for your hand…</span></p>
       </div>
       <div class="meter is-idle" id="meter"><span class="fill"></span><span class="dot"></span></div>
-      <h2 class="msg msg-lg" id="hunt-msg">You're far away….</h2>
-      <p class="sub" id="hunt-sub">The ghost is hiding somewhere else</p>
+      <div class="swap hunt-text" id="hunt-text">
+        <div>
+          <h2 class="msg msg-lg">You're far away….</h2>
+          <p class="sub">The ghost is hiding somewhere else</p>
+        </div>
+        <div>
+          <h2 class="msg msg-lg">You're getting close!</h2>
+          <p class="sub">Something is hiding nearby….</p>
+        </div>
+      </div>
     </section>
 
     <section class="screen" id="moved">

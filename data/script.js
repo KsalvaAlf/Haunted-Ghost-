@@ -5,32 +5,30 @@ const MAX_GAP_CM = 40; // Same as MAX_GAME_GAP_CM on the board.
 const CLOSE_GHOST_GAP_CM = 5;
 const ROUND_LENGTH_MS = 10000;
 const CONNECTION_TIMEOUT_MS = 3000;
-const MOVED_SCREEN_MS = 2000;
 const RECONNECT_DELAY_MS = 2000;
 
 const $ = (id) => document.getElementById(id);
 const scene = $("scene");
 const meter = $("meter");
-const bars = [...$("bars").children];
-const heat = $("heat");
-const huntMsg = $("hunt-msg");
-const huntSub = $("hunt-sub");
+const barBox = $("bars");
+const bars = [...barBox.children];
+// Stacked texts that CSS cross-fades; the one with .is-on shows.
+const heatTexts = [...$("heat").children]; // [Cold, Hot!, Waiting for your hand…]
+const huntTexts = [...$("hunt-text").children]; // [far, close]
 const muteButton = $("mute");
 
 let socket;
 let reconnectTimer;
 let connectionWatchdog;
 let roundTimer;
-let movedTimer;
-let movedUntil = 0;
 let currentPhase = "waiting";
+let ghostMoved = false; // From the board: show the "ghost moved" screen.
 let currentScreen = "home";
 let ghostSpot = (MIN_GHOST_DISTANCE_CM + MAX_GHOST_DISTANCE_CM) / 2;
 let tauntSentThisRound = false;
 let newGameRequested = false;
-let isClose = null;
 
-// ---------- Screens ----------
+// ---------- Screens: chosen ONLY from what the board sends ----------
 
 function showScreen(name) {
   if (name === currentScreen) {
@@ -46,45 +44,34 @@ function showScreen(name) {
 }
 
 function render() {
+  // The music plays while a game is on and fades out when it goes back to waiting.
+  setMusic(currentPhase !== "waiting");
   if (currentPhase === "intro") {
     showScreen("intro");
   } else if (currentPhase === "playing") {
-    showScreen(Date.now() < movedUntil ? "moved" : "hunt");
+    showScreen(ghostMoved ? "moved" : "hunt");
   } else if (currentPhase === "post_catch") {
     showScreen("caught");
   } else {
     showScreen("home");
   }
-}
-
-function showMoved() {
-  movedUntil = Date.now() + MOVED_SCREEN_MS;
-  render();
-  window.clearTimeout(movedTimer);
-  movedTimer = window.setTimeout(render, MOVED_SCREEN_MS);
+  updateSoundHint();
 }
 
 // Move the dot and the bars. No distance numbers are shown anywhere.
+// With no valid hand: bars dim grey, dot faded on the left, "Waiting for your hand…".
 function updateHand(valid, gap) {
   const hasHand = valid && Number.isFinite(gap);
-  meter.classList.toggle("is-idle", !hasHand);
-  if (!hasHand) {
-    return; // The dot fades and stays where it was.
-  }
-  const closeness = 1 - Math.min(1, Math.max(0, gap / MAX_GAP_CM));
-  meter.style.setProperty("--pos", closeness.toFixed(3));
-  const lit = Math.max(1, Math.round(closeness * bars.length));
-  bars.forEach((bar, i) => bar.classList.toggle("on", i < lit));
+  const closeness = hasHand ? 1 - Math.min(1, Math.max(0, gap / MAX_GAP_CM)) : 0;
+  const lit = hasHand ? Math.max(1, Math.round(closeness * bars.length)) : 0;
+  const mode = !hasHand ? 2 : (gap <= CLOSE_GHOST_GAP_CM ? 1 : 0);
 
-  const close = gap <= CLOSE_GHOST_GAP_CM;
-  if (close !== isClose) {
-    isClose = close;
-    heat.textContent = close ? "Hot!" : "Cold";
-    heat.classList.toggle("hot", close);
-    huntMsg.textContent = close ? "You're getting close!" : "You're far away….";
-    huntSub.textContent = close ? "Something is hiding nearby…." :
-      "The ghost is hiding somewhere else";
-  }
+  meter.classList.toggle("is-idle", !hasHand);
+  barBox.classList.toggle("is-idle", !hasHand);
+  meter.style.setProperty("--pos", closeness.toFixed(3));
+  bars.forEach((bar, i) => bar.classList.toggle("on", i < lit));
+  heatTexts.forEach((text, i) => text.classList.toggle("is-on", i === mode));
+  huntTexts.forEach((text, i) => text.classList.toggle("is-on", i === mode));
 }
 
 function setGhostSpot(distance) {
@@ -92,6 +79,8 @@ function setGhostSpot(distance) {
     Math.max(MIN_GHOST_DISTANCE_CM, distance));
 }
 
+// Game rule, not a screen switch: after 10 s the page asks the board to move
+// the ghost. The board then sends "moved", and only that changes the screen.
 function startRoundTimer() {
   window.clearTimeout(roundTimer);
   tauntSentThisRound = false;
@@ -102,7 +91,6 @@ function startRoundTimer() {
     tauntSentThisRound = true;
     setGhostSpot(MIN_GHOST_DISTANCE_CM +
       Math.random() * (MAX_GHOST_DISTANCE_CM - MIN_GHOST_DISTANCE_CM));
-    showMoved();
     sendToBoard(`taunt:${ghostSpot.toFixed(1)}`);
   }, ROUND_LENGTH_MS);
 }
@@ -115,6 +103,7 @@ function sendToBoard(text) {
 
 function handleState(data) {
   currentPhase = data.phase;
+  ghostMoved = data.moved === true;
   if (Number.isFinite(data.spot)) {
     setGhostSpot(data.spot);
   }
@@ -131,11 +120,11 @@ function handleEvent(name) {
     currentPhase = "intro";
   } else if (name === "playing") {
     currentPhase = "playing";
+    ghostMoved = false;
     newGameRequested = false;
-    movedUntil = 0;
+    updateHand(false, null); // Neutral until a valid hand arrives.
     startRoundTimer();
   } else if (name === "taunt") {
-    showMoved();
     startRoundTimer();
   } else if (name === "caught") {
     window.clearTimeout(roundTimer);
@@ -156,12 +145,19 @@ function handleEvent(name) {
 
 // ---------- Music (made in the browser, no sound files) ----------
 
-let audio;
+const MUSIC_VOLUME = 0.4;
+const FADE_S = 1;
+// A slow eerie motif in A minor with a flat second, repeated.
+const MOTIF = [440, 523.3, 466.2, 349.2, 440, 311.1, 329.6, 293.7];
+const NOTE_GAP_S = 1.6;
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+// Made once. Phones keep it "suspended" until a touch.
+const audio = AudioCtx ? new AudioCtx() : null;
 let master;
 let echo;
 let muted = false;
-// A minor with a flat second and a tritone sounds eerie.
-const EERIE_NOTES = [220, 233.1, 261.6, 311.1, 329.6, 440, 466.2];
+let musicWanted = false;
+let motifStep = 0;
 
 function tone(freq, at, length, volume, type) {
   const osc = audio.createOscillator();
@@ -169,7 +165,7 @@ function tone(freq, at, length, volume, type) {
   osc.type = type;
   osc.frequency.value = freq;
   gain.gain.setValueAtTime(0.0001, at);
-  gain.gain.exponentialRampToValueAtTime(volume, at + length * 0.3);
+  gain.gain.exponentialRampToValueAtTime(volume, at + length * 0.25);
   gain.gain.exponentialRampToValueAtTime(0.0001, at + length);
   osc.connect(gain);
   gain.connect(master);
@@ -178,24 +174,17 @@ function tone(freq, at, length, volume, type) {
   osc.stop(at + length + 0.1);
 }
 
-function eerieNote() {
-  const freq = EERIE_NOTES[Math.floor(Math.random() * EERIE_NOTES.length)];
-  tone(freq, audio.currentTime, 3, 0.05, "sine");
-  window.setTimeout(eerieNote, 2500 + Math.random() * 3500);
+function playMotif() {
+  if (musicWanted && audio.state === "running") {
+    tone(MOTIF[motifStep % MOTIF.length], audio.currentTime, 2.4, 0.22, "sine");
+    motifStep += 1;
+  }
+  window.setTimeout(playMotif, NOTE_GAP_S * 1000);
 }
 
-function startAudio() {
-  if (audio) {
-    audio.resume();
-    return;
-  }
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) {
-    return;
-  }
-  audio = new AudioCtx();
+function buildMusic() {
   master = audio.createGain();
-  master.gain.value = 0.5;
+  master.gain.value = 0;
   master.connect(audio.destination);
 
   echo = audio.createDelay();
@@ -206,15 +195,16 @@ function startAudio() {
   feedback.connect(echo);
   echo.connect(master);
 
-  // Low drone: three soft tones through a slowly moving filter.
+  // Low drone through a slowly moving filter. 110 Hz and up, so phone
+  // speakers can play it.
   const filter = audio.createBiquadFilter();
   filter.type = "lowpass";
-  filter.frequency.value = 240;
+  filter.frequency.value = 600;
   const drone = audio.createGain();
-  drone.gain.value = 0.07;
+  drone.gain.value = 0.3;
   filter.connect(drone);
   drone.connect(master);
-  [55, 55.4, 82.4].forEach((freq) => {
+  [110, 110.7, 164.8].forEach((freq) => {
     const osc = audio.createOscillator();
     osc.type = "triangle";
     osc.frequency.value = freq;
@@ -223,38 +213,82 @@ function startAudio() {
   });
   const lfo = audio.createOscillator();
   const lfoDepth = audio.createGain();
-  lfo.frequency.value = 0.07;
-  lfoDepth.gain.value = 90;
+  lfo.frequency.value = 0.08;
+  lfoDepth.gain.value = 250;
   lfo.connect(lfoDepth);
   lfoDepth.connect(filter.frequency);
   lfo.start();
 
-  eerieNote();
-  document.body.classList.add("has-audio");
+  audio.onstatechange = () => {
+    console.log(`audio: ${audio.state}`);
+    document.body.classList.toggle("has-audio", audio.state === "running");
+    updateSoundHint();
+  };
+  console.log(`audio: ${audio.state}`);
+  playMotif();
+}
+
+function resumeAudio() {
+  if (audio && audio.state !== "running") {
+    audio.resume()
+      .then(() => console.log(`audio: ${audio.state}`))
+      .catch(() => console.log(`audio: ${audio.state}`));
+  }
+}
+
+// Fade the music in or out over 1 s.
+function applyVolume() {
+  if (!audio) {
+    return;
+  }
+  const now = audio.currentTime;
+  master.gain.cancelScheduledValues(now);
+  master.gain.setValueAtTime(master.gain.value, now);
+  master.gain.linearRampToValueAtTime(
+    musicWanted && !muted ? MUSIC_VOLUME : 0, now + FADE_S);
+}
+
+function setMusic(on) {
+  if (on === musicWanted) {
+    return;
+  }
+  musicWanted = on;
+  if (on) {
+    resumeAudio();
+  }
+  applyVolume();
+}
+
+// Small corner hint when a game is on but the phone still blocks sound.
+function updateSoundHint() {
+  const blocked = Boolean(audio) && audio.state !== "running";
+  document.body.classList.toggle("show-hint",
+    blocked && currentPhase !== "waiting");
 }
 
 function playVictory() {
-  if (!audio || muted) {
+  if (!audio || muted || audio.state !== "running") {
     return;
   }
   const now = audio.currentTime;
   [440, 523.3, 622.3, 880, 1244.5].forEach((freq, i) => {
-    tone(freq, now + i * 0.13, i === 4 ? 1.2 : 0.4, 0.12, "triangle");
+    tone(freq, now + i * 0.13, i === 4 ? 1.2 : 0.4, 0.3, "triangle");
   });
 }
 
-$("start").addEventListener("click", startAudio);
+if (audio) {
+  buildMusic();
+}
 muteButton.addEventListener("click", () => {
   muted = !muted;
-  master.gain.setTargetAtTime(muted ? 0 : 0.5, audio.currentTime, 0.05);
+  applyVolume();
   muteButton.classList.toggle("is-muted", muted);
   muteButton.setAttribute("aria-label", muted ? "Unmute music" : "Mute music");
 });
-// Phones pause audio in the background; any tap brings it back.
-document.addEventListener("pointerdown", () => {
-  if (audio && audio.state === "suspended") {
-    audio.resume();
-  }
+// Phones block sound until the first touch, and pause it in the background.
+// Any touch, click or key anywhere on the page turns it on. No button.
+["pointerdown", "touchend", "click", "keydown"].forEach((type) => {
+  document.addEventListener(type, resumeAudio, { passive: true });
 });
 
 // ---------- Connection to the detector ----------

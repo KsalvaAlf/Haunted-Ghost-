@@ -13,9 +13,20 @@
   - The camera is attached but is not used by this project; nothing initializes it.
 
   Game flow:
-  - The game starts when the motion sensor confirms a person.
-  - The game stops when the motion sensor confirms that nobody is there
-    (LOW for 5 s), but never in the middle of a hunt round.
+  - The game starts on a new motion trigger: the motion pin goes LOW to HIGH and
+    stays HIGH for 1000 ms. Shorter pulses are noise (fan, WiFi) and are ignored.
+    Motion that never stopped does not start a game. All motion in the first
+    10 s after power-on is ignored while the sensor warms up.
+  - When the intro starts, the LED flashes blue, red, green once ("ghost woke up").
+  - During the hunt, the game stops when there is no valid hand for 8 s, even
+    if the motion sensor still sees somebody.
+  - In the intro and after a catch, the game stops when the motion sensor
+    confirms that nobody is there (LOW for 5 s).
+  - After a stop there is a 5 s cooldown. Only a motion trigger that starts
+    after the cooldown can start a new game.
+  - One value, handValid, decides the buzzer, the LED and the page. A hand is
+    valid when it is in range and is not a still object (a reading that stays
+    within 1 cm for 3 s is a still object, not a hand).
 */
 
 #include <Arduino.h>
@@ -54,8 +65,16 @@ constexpr size_t SERIAL_TX_BUFFER_BYTES = 1024;
 constexpr int SERIAL_STATUS_LINE_BYTES = 128;
 constexpr unsigned long INTRO_DURATION_MS = 2000;
 constexpr unsigned long CAUGHT_HOLD_MS = 2000;
-constexpr unsigned long MOTION_CONFIRM_HIGH_MS = 200;
+// A real person keeps the AM312 HIGH for about 2 s; fan or WiFi noise is short.
+constexpr unsigned long MOTION_MIN_HIGH_MS = 1000;
+constexpr unsigned long MOTION_WARMUP_MS = 10000;
+constexpr unsigned long WAKE_LED_STEP_MS = 200;
+constexpr unsigned long TAUNT_SCREEN_MS = 2000;
 constexpr unsigned long NOBODY_CONFIRM_LOW_MS = 5000;
+constexpr unsigned long NO_HAND_STOP_MS = 8000;
+constexpr unsigned long STOP_COOLDOWN_MS = 5000;
+constexpr unsigned long STILL_OBJECT_MS = 3000;
+constexpr float STILL_OBJECT_RANGE_CM = 1.0f;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 constexpr unsigned long WIFI_BLINK_INTERVAL_MS = 300;
 constexpr unsigned long STARTUP_TEST_STEP_MS = 300;
@@ -107,10 +126,27 @@ float lastGoodHandCm = 0.0f;
 float lastRawDistanceCm = -1.0f;
 float currentGapCm = 0.0f;
 float ghostSpotCm = 25.0f;
-bool handPresent = false;
+// The ONE hand value. Change it only through setHandValid().
+bool handValid = false;
 bool haveCurrentGap = false;
 bool haveDistanceReading = false;
 uint8_t badReadingsInARow = 0;
+// Still-object rule: where the reading settled and since when.
+float stillAnchorCm = -100.0f;
+unsigned long stillSinceAt = 0;
+unsigned long lastValidHandAt = 0;
+// After a stop, a new game needs a motion trigger that starts at or after this time.
+// At power-on this is the end of the sensor warm-up, so warm-up motion never counts.
+unsigned long cooldownEndsAt = 0;
+bool cooldownEndPending = false;
+unsigned long motionWarmupEndsAt = 0;
+bool warmupEndPending = true;
+// "Ghost woke up" LED effect at the start of the intro: blue, red, green.
+bool wakeLedIsActive = false;
+uint8_t wakeLedStep = 0;
+unsigned long nextWakeLedStepAt = 0;
+// While this time is ahead, the page shows the "ghost moved" screen.
+unsigned long tauntScreenEndsAt = 0;
 
 // Motion sensor state: the raw pin level and the filtered "somebody is here" result.
 bool motionPinWasHigh = false;
@@ -252,21 +288,38 @@ void setPhase(GamePhase newPhase, unsigned long now) {
   phaseStartedAt = now;
 }
 
+// Every change of the one hand value goes through here and is printed to Serial.
+void setHandValid(bool valid, const char *reason) {
+  if (valid == handValid) {
+    return;
+  }
+  handValid = valid;
+  Serial.print("Hand valid: ");
+  Serial.print(valid ? "yes" : "no");
+  Serial.print(" (");
+  Serial.print(reason);
+  Serial.println(")");
+}
+
 // Send the latest sensor/game snapshot to one new browser or every open browser.
 void sendStateTo(AsyncWebSocketClient *client) {
-  char payload[200];
+  char payload[220];
+  // The page shows the "ghost moved" screen only while the board says so.
+  const char *moved = (phase == GamePhase::Playing &&
+                       static_cast<long>(tauntScreenEndsAt - millis()) > 0)
+                          ? "true" : "false";
   if (haveCurrentGap) {
     snprintf(payload, sizeof(payload),
              "{\"type\":\"state\",\"phase\":\"%s\",\"valid\":%s,"
-             "\"hand\":%.1f,\"gap\":%.1f,\"spot\":%.1f}",
-             phaseName(phase), handPresent ? "true" : "false",
-             lastGoodHandCm, currentGapCm, ghostSpotCm);
+             "\"hand\":%.1f,\"gap\":%.1f,\"spot\":%.1f,\"moved\":%s}",
+             phaseName(phase), handValid ? "true" : "false",
+             lastGoodHandCm, currentGapCm, ghostSpotCm, moved);
   } else {
     snprintf(payload, sizeof(payload),
              "{\"type\":\"state\",\"phase\":\"%s\",\"valid\":%s,"
-             "\"hand\":%.1f,\"gap\":null,\"spot\":%.1f}",
-             phaseName(phase), handPresent ? "true" : "false",
-             lastGoodHandCm, ghostSpotCm);
+             "\"hand\":%.1f,\"gap\":null,\"spot\":%.1f,\"moved\":%s}",
+             phaseName(phase), handValid ? "true" : "false",
+             lastGoodHandCm, ghostSpotCm, moved);
   }
   if (client != nullptr) {
     client->text(payload);
@@ -380,17 +433,54 @@ void serviceCaughtLedBlink(unsigned long now) {
   nextCaughtLedStepAt = now + CAUGHT_LED_STEP_MS;
 }
 
+// "Ghost woke up": blue, red, green once, 200 ms each, without pausing the loop.
+void startWakeLed(unsigned long now) {
+  wakeLedIsActive = true;
+  wakeLedStep = 0;
+  nextWakeLedStepAt = now;
+}
+
+void serviceWakeLed(unsigned long now) {
+  if (!wakeLedIsActive || now < nextWakeLedStepAt) {
+    return;
+  }
+  switch (wakeLedStep) {
+    case 0: setLed(false, false, true); break;  // blue
+    case 1: setLed(true, false, false); break;  // red
+    case 2: setLed(false, true, false); break;  // green
+    default:
+      setLed(false, false, false);
+      wakeLedIsActive = false;
+      return;
+  }
+  ++wakeLedStep;
+  nextWakeLedStepAt = now + WAKE_LED_STEP_MS;
+}
+
 void resetPlayingState() {
+  wakeLedIsActive = false;
   setPhase(GamePhase::Playing, millis());
   caughtStartedAt = 0;
   haveCurrentGap = false;
   nextBeepAt = phaseStartedAt;
+  // The 8 s no-hand timer starts with the round.
+  lastValidHandAt = phaseStartedAt;
   silenceBuzzer();
   setLed(false, false, false);
 }
 
-// Return to the waiting phase with the buzzer quiet and the LED off.
-void stopGame(unsigned long now) {
+// Return to the waiting phase with the buzzer quiet and the LED off, then
+// start the cooldown before a new motion trigger can start another game.
+void stopGame(unsigned long now, const char *reason) {
+  Serial.print("Game stopped: ");
+  Serial.print(reason);
+  Serial.print(". Cooldown ");
+  Serial.print(STOP_COOLDOWN_MS / 1000);
+  Serial.println(" s.");
+  cooldownEndsAt = now + STOP_COOLDOWN_MS;
+  cooldownEndPending = true;
+  wakeLedIsActive = false;
+  tauntScreenEndsAt = 0;
   setPhase(GamePhase::WaitingForPlayer, now);
   soundSequence = SoundSequence::None;
   soundNoteIsOn = false;
@@ -437,6 +527,7 @@ void servicePendingCommands() {
       haveCurrentGap = false;
       silenceBuzzer();
       beginSoundSequence(SoundSequence::Taunt);
+      tauntScreenEndsAt = millis() + TAUNT_SCREEN_MS;
       nextBeepAt = millis() + FAR_BEEP_INTERVAL_MS;
       sendEvent("taunt");
       sendStateTo(nullptr);
@@ -569,16 +660,27 @@ void runStartupTest() {
   Serial.println("Startup test complete.");
 }
 
-// AM312 filter: motion counts after 200 ms of HIGH; nobody counts after 5 s of LOW.
+// AM312 filter: motion counts after 1000 ms of continuous HIGH that started after
+// the 10 s warm-up; nobody counts after 5 s of LOW.
 void updateMotionSensor(unsigned long now) {
   const bool pinIsHigh = digitalRead(MOTION_PIN) == HIGH;
+  const bool warmedUp = now >= motionWarmupEndsAt;
   if (pinIsHigh != motionPinWasHigh) {
+    // A HIGH pulse that ends before 1000 ms is noise, not a person.
+    const unsigned long pulseMs = now - motionPinChangedAt;
+    if (!pinIsHigh && warmedUp && pulseMs < MOTION_MIN_HIGH_MS) {
+      Serial.print("motion ignored (too short: ");
+      Serial.print(pulseMs);
+      Serial.println(" ms)");
+    }
     motionPinWasHigh = pinIsHigh;
     motionPinChangedAt = now;
   }
 
   const unsigned long timeAtThisLevel = now - motionPinChangedAt;
-  if (!personPresent && pinIsHigh && timeAtThisLevel >= MOTION_CONFIRM_HIGH_MS) {
+  if (!personPresent && warmedUp && pinIsHigh &&
+      static_cast<long>(motionPinChangedAt - motionWarmupEndsAt) >= 0 &&
+      timeAtThisLevel >= MOTION_MIN_HIGH_MS) {
     personPresent = true;
     Serial.println("Motion: yes");
   } else if (personPresent && !pinIsHigh &&
@@ -603,8 +705,19 @@ float readDistanceCm() {
   return (static_cast<float>(echoTime) * SOUND_SPEED_CM_PER_MICROSECOND) / 2.0f;
 }
 
-// One bad reading keeps the last good one; three bad readings in a row mean the hand is gone.
-void updateHandFromDistance(float measuredDistance) {
+// The motion pin went LOW to HIGH at or after the cooldown (or the warm-up),
+// and has stayed HIGH for 1000 ms. Motion that was already going on before that does not count.
+bool newMotionTriggered(unsigned long now) {
+  return now >= cooldownEndsAt && motionPinWasHigh &&
+         static_cast<long>(motionPinChangedAt - cooldownEndsAt) >= 0 &&
+         now - motionPinChangedAt >= MOTION_MIN_HIGH_MS;
+}
+
+// Decide the one hand value.
+// - One bad reading keeps the last good one; three bad readings in a row mean the hand is gone.
+// - A reading that stays within 1 cm for 3 s is a still object, not a hand. It counts
+//   as a hand again as soon as it moves more than 1 cm.
+void updateHandFromDistance(float measuredDistance, unsigned long now) {
   lastRawDistanceCm = measuredDistance;
   haveDistanceReading = true;
 
@@ -613,34 +726,49 @@ void updateHandFromDistance(float measuredDistance) {
   if (readingIsGood) {
     badReadingsInARow = 0;
     lastGoodHandCm = measuredDistance;
-    handPresent = true;
-    return;
+    if (fabsf(measuredDistance - stillAnchorCm) > STILL_OBJECT_RANGE_CM) {
+      stillAnchorCm = measuredDistance;
+      stillSinceAt = now;
+    }
+    if (now - stillSinceAt >= STILL_OBJECT_MS) {
+      setHandValid(false, "still object: within 1 cm for 3 s");
+    } else {
+      setHandValid(true, "moving reading in range");
+    }
+  } else {
+    if (badReadingsInARow < BAD_READINGS_BEFORE_HAND_GONE) {
+      ++badReadingsInARow;
+    }
+    if (badReadingsInARow >= BAD_READINGS_BEFORE_HAND_GONE) {
+      // Forget the anchor, so a hand that comes back is valid at once.
+      stillAnchorCm = -100.0f;
+      setHandValid(false, "3 bad readings in a row");
+    }
   }
 
-  if (badReadingsInARow < BAD_READINGS_BEFORE_HAND_GONE) {
-    ++badReadingsInARow;
-  }
-  if (badReadingsInARow >= BAD_READINGS_BEFORE_HAND_GONE) {
-    handPresent = false;
+  if (handValid) {
+    lastValidHandAt = now;
   }
 }
 
 // This state machine moves through waiting, introduction, play, and post-catch.
 void readSensorAndUpdateGame(unsigned long now) {
-  updateHandFromDistance(readDistanceCm());
+  updateHandFromDistance(readDistanceCm(), now);
 
   if (phase == GamePhase::WaitingForPlayer) {
-    if (personPresent) {
+    if (newMotionTriggered(now)) {
+      Serial.println("New motion trigger: starting the intro.");
       setPhase(GamePhase::Intro, now);
+      startWakeLed(now);
       sendEvent("intro");
     }
     return;
   }
 
-  // The game stops when the motion sensor confirms nobody is here, but never in the
-  // middle of a hunt round: during Playing the stop waits until the round ends.
+  // In the intro and after a catch, the game stops when the motion sensor
+  // confirms nobody is here. During the hunt only the hand decides (below).
   if (!personPresent && phase != GamePhase::Playing) {
-    stopGame(now);
+    stopGame(now, "motion sensor saw nobody for 5 s");
     return;
   }
 
@@ -654,16 +782,14 @@ void readSensorAndUpdateGame(unsigned long now) {
   }
 
   if (phase == GamePhase::Playing) {
-    if (!handPresent) {
+    if (!handValid) {
       currentGapCm = 0.0f;
       haveCurrentGap = false;
       caughtStartedAt = 0;
-      if (soundSequence == SoundSequence::None) {
-        silenceBuzzer();
+      if (now - lastValidHandAt >= NO_HAND_STOP_MS) {
+        stopGame(now, "no valid hand for 8 s");
       }
-      if (soundSequence != SoundSequence::Taunt) {
-        setLed(false, false, false);
-      }
+      // updatePlayingIndicators() keeps the buzzer silent and the LED off.
       return;
     }
 
@@ -679,7 +805,8 @@ void readSensorAndUpdateGame(unsigned long now) {
         startCaughtLedBlink();
         setPhase(GamePhase::PostCatch, millis());
         postCatchPromptSent = false;
-        handPresent = false;
+        // A new game needs a fresh hand reading after the catch.
+        setHandValid(false, "ghost caught, waiting for a new hand");
         haveCurrentGap = false;
         sendEvent("caught_ready");
         return;
@@ -692,7 +819,7 @@ void readSensorAndUpdateGame(unsigned long now) {
   }
 
   if (phase == GamePhase::PostCatch) {
-    if (handPresent && !postCatchPromptSent) {
+    if (handValid && !postCatchPromptSent) {
       postCatchPromptSent = true;
       sendEvent("new_game_prompt");
     }
@@ -703,11 +830,22 @@ void updatePlayingIndicators(unsigned long now) {
   if (phase != GamePhase::Playing) {
     return;
   }
+  // No valid hand: the page shows no hand, so the buzzer is silent (tunes too)
+  // and the LED is off. This runs every loop, so it is never late.
+  if (!handValid) {
+    if (soundSequence != SoundSequence::None) {
+      soundSequence = SoundSequence::None;
+      soundNoteIsOn = false;
+    }
+    silenceBuzzer();
+    setLed(false, false, false);
+    return;
+  }
   if (soundSequence == SoundSequence::Taunt) {
     setLed(false, true, false);
     return;
   }
-  if (soundSequence != SoundSequence::None || !handPresent || !haveCurrentGap) {
+  if (soundSequence != SoundSequence::None || !haveCurrentGap) {
     return;
   }
 
@@ -760,7 +898,7 @@ void printSerialStatus(unsigned long now) {
     Serial.print(" cm");
   }
   Serial.print(" | Hand: ");
-  if (handPresent) {
+  if (handValid) {
     Serial.print(lastGoodHandCm, 1);
     Serial.print(" cm");
     if (badReadingsInARow > 0) {
@@ -815,6 +953,10 @@ void setup() {
 
   motionPinWasHigh = digitalRead(MOTION_PIN) == HIGH;
   motionPinChangedAt = millis();
+  // Ignore all motion for the first 10 s while the AM312 warms up.
+  motionWarmupEndsAt = millis() + MOTION_WARMUP_MS;
+  cooldownEndsAt = motionWarmupEndsAt;
+  Serial.println("Motion sensor warm-up: ignoring motion for 10 s.");
 
   randomSeed(esp_random());
   littleFsReady = LittleFS.begin(true);
@@ -830,6 +972,15 @@ void loop() {
   const unsigned long now = millis();
   updateWifiRetry(now);
   updateMotionSensor(now);
+  if (warmupEndPending && now >= motionWarmupEndsAt) {
+    warmupEndPending = false;
+    Serial.println("Motion sensor warm-up done.");
+  }
+  if (cooldownEndPending && now >= cooldownEndsAt) {
+    cooldownEndPending = false;
+    Serial.println("Cooldown ended: waiting for a new motion trigger "
+                   "(pin LOW then HIGH for 500 ms).");
+  }
   servicePendingCommands();
 
   if (accessPointReady && now - lastSensorReadAt >= SENSOR_INTERVAL_MS) {
@@ -840,6 +991,7 @@ void loop() {
   const unsigned long currentTime = millis();
   serviceSoundSequence(currentTime);
   serviceCaughtLedBlink(currentTime);
+  serviceWakeLed(currentTime);
   updatePlayingIndicators(currentTime);
   printSerialStatus(currentTime);
 

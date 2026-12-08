@@ -17,6 +17,8 @@
   --fs-xl: 28px;
   --fs-xxl: 38px;
   --fade: 300ms;
+  --enter: 500ms;
+  --leave: 1s;
   --follow: 150ms;
   font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -62,16 +64,18 @@ button {
   z-index: 6;
   top: max(40px, env(safe-area-inset-top));
   right: 16px;
-  display: none;
   width: 36px;
   height: 36px;
   padding: 7px;
   border: 1px solid var(--track);
   border-radius: 50%;
   background: transparent;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--fade) ease, visibility var(--fade);
 }
 
-.has-audio .mute { display: block; }
+.has-audio .mute { opacity: 1; visibility: visible; }
 
 .mute svg {
   display: block;
@@ -82,10 +86,31 @@ button {
   stroke-linejoin: round;
 }
 
-.mute .slash, .mute.is-muted .wave { display: none; }
-.mute.is-muted .slash { display: inline; }
+.mute path { transition: opacity var(--fade) ease; }
+.mute .slash, .mute.is-muted .wave { opacity: 0; }
+.mute.is-muted .slash { opacity: 1; }
 
-/* Screens sit on top of each other and cross-fade. */
+/* Small corner hint while the phone still blocks sound. Not a button:
+   a touch anywhere on the page turns the sound on. */
+.sound-hint {
+  position: absolute;
+  z-index: 6;
+  right: 16px;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity var(--fade) ease, visibility var(--fade);
+}
+
+.show-hint .sound-hint { opacity: 1; visibility: visible; }
+
+/* Screens stay stacked and never leave the page. A screen comes in over
+   --enter and rises into place; a screen with a ghost leaves over --leave,
+   so the ghost fades out to black. */
 .screen {
   position: absolute;
   inset: 0;
@@ -97,12 +122,19 @@ button {
   text-align: center;
   opacity: 0;
   visibility: hidden;
-  transition: opacity var(--fade) ease, visibility var(--fade);
+  transform: translateY(16px);
+  transition: opacity var(--leave) ease, transform var(--leave) ease,
+    visibility var(--leave);
 }
+
+#hunt:not(.is-active) { transition-duration: var(--enter); }
 
 .screen.is-active {
   opacity: 1;
   visibility: visible;
+  transform: none;
+  transition: opacity var(--enter) ease-out, transform var(--enter) ease-out,
+    visibility 0s;
 }
 
 .home-title {
@@ -127,18 +159,20 @@ button {
   font-size: var(--fs-md);
 }
 
-.start {
-  margin-top: 40px;
-  padding: 10px 24px;
-  border: 1px solid var(--cyan);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--cyan);
-  font-size: var(--fs-md);
-  box-shadow: 0 0 16px var(--cyan-glow);
+/* Two texts in one place: the one with .is-on shows, the other fades away. */
+.swap { display: grid; }
+
+.swap > * {
+  grid-area: 1 / 1;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity var(--fade) ease, transform var(--fade) ease;
 }
 
-.has-audio .start { visibility: hidden; }
+.swap > .is-on {
+  opacity: 1;
+  transform: none;
+}
 
 /* Ghost */
 .ghost {
@@ -166,23 +200,33 @@ button {
   50% { transform: translateY(-12px); }
 }
 
+/* Ghost appears: fade in and float up into place. */
+.screen.is-active .float,
+.screen.is-active .wiggle { animation: ghost-in 600ms ease-out both; }
+
+@keyframes ghost-in {
+  from { opacity: 0; transform: translateY(24px); }
+}
+
 .intro-fade { opacity: 0; }
 
-.screen.is-active .intro-fade { animation: intro-fade 2s ease forwards; }
+/* The ghost fades in and floats up, then stays until the board changes the
+   phase. Leaving the screen fades it out to black (--leave). */
+.screen.is-active .intro-fade { animation: intro-in 600ms ease-out forwards; }
 
-/* In for the first quarter, hold during the beeps, then out to black. */
-@keyframes intro-fade {
-  0% { opacity: 0; }
-  25%, 62% { opacity: 1; }
-  92%, 100% { opacity: 0; }
+@keyframes intro-in {
+  from { opacity: 0; transform: translateY(24px); }
+  to { opacity: 1; transform: none; }
 }
 
-.wiggle img {
-  filter: grayscale(1) brightness(0.62);
-  transition: filter var(--fade) ease;
+/* The ghost moved: it turns grey and wiggles. */
+.screen.is-active .wiggle img {
+  animation: turn-grey 500ms ease forwards, wiggle 0.5s ease-in-out infinite;
 }
 
-.screen.is-active .wiggle img { animation: wiggle 0.5s ease-in-out infinite; }
+@keyframes turn-grey {
+  to { filter: grayscale(1) brightness(0.62); }
+}
 
 @keyframes wiggle {
   25% { transform: translateX(-8px) rotate(-5deg); }
@@ -236,7 +280,7 @@ button {
   width: 22px;
   border-radius: 3px;
   background: var(--bar-off);
-  transition: background-color var(--follow) linear;
+  transition: background-color var(--follow) linear, opacity var(--fade) ease;
 }
 
 .bars i:nth-child(1) { height: 18px; }
@@ -252,7 +296,11 @@ button {
   font-weight: 600;
 }
 
-.heat.hot { color: var(--cyan); }
+.heat .hot { color: var(--cyan); }
+.heat .wait { color: var(--text-dim); font-weight: 400; }
+
+/* No valid hand yet: bars dim grey, dot faded and resting on the left. */
+.bars.is-idle i { opacity: 0.6; }
 
 /* Hand meter: left is far from the ghost, right is close. */
 .meter {
