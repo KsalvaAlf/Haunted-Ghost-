@@ -3,31 +3,62 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#030306">
+  <meta name="theme-color" content="#000000">
   <title>Haunted Ghost</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <main class="scene" id="scene">
-    <h1 class="title">Haunted Ghost</h1>
+  <main class="scene" id="scene" data-screen="home">
+    <p class="brand">Haunted Ghost</p>
+    <button class="mute" id="mute" type="button" aria-label="Mute music">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="wave" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/><path class="slash" d="M16 9l6 6M22 9l-6 6"/></svg>
+    </button>
 
-    <div class="beam" id="beam" aria-hidden="true"></div>
-    <div class="ghost" id="ghost" aria-hidden="true">
-      <svg viewBox="0 0 120 140" role="presentation">
-        <path class="ghost-shape"
-          d="M17 126 C22 117 17 111 19 101 L18 51 C18 23 37 8 60 8
-             C84 8 102 25 102 51 L102 101 C103 112 97 117 103 126
-             C94 131 88 122 79 127 C70 132 66 137 58 130
-             C49 123 44 131 36 130 C28 128 25 122 17 126 Z"/>
-        <circle class="eye" cx="45" cy="61" r="5"/>
-        <circle class="eye" cx="75" cy="61" r="5"/>
-      </svg>
-    </div>
+    <section class="screen is-active" id="home">
+      <h1 class="home-title">Haunted Ghost</h1>
+      <div class="ghost glow float"><img src="/ghost.svg" alt=""></div>
+      <h2 class="msg">Is anyone there…?</h2>
+      <button class="start" id="start" type="button">Tap to start</button>
+    </section>
 
-    <div class="rings" id="rings" aria-hidden="true">
-      <span></span><span></span><span></span>
-    </div>
-    <p class="message" id="message" aria-live="polite"></p>
+    <section class="screen" id="intro">
+      <div class="intro-fade">
+        <div class="ghost glow float"><img src="/ghost.svg" alt=""></div>
+        <h2 class="msg msg-lg">Catch me if you dare</h2>
+        <p class="sub">The hunt is about to begin…</p>
+      </div>
+    </section>
+
+    <section class="screen" id="hunt">
+      <div class="signal" id="signal">
+        <p class="signal-name">GHOST SIGNAL</p>
+        <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i></div>
+        <p class="heat" id="heat">Cold</p>
+      </div>
+      <div class="meter is-idle" id="meter"><span class="fill"></span><span class="dot"></span></div>
+      <h2 class="msg msg-lg" id="hunt-msg">You're far away….</h2>
+      <p class="sub" id="hunt-sub">The ghost is hiding somewhere else</p>
+    </section>
+
+    <section class="screen" id="moved">
+      <div class="ghost wiggle"><img src="/ghost.svg" alt=""></div>
+      <h2 class="msg msg-lg">The ghost moved!</h2>
+      <p class="sub">It found a new hiding spot</p>
+    </section>
+
+    <section class="screen" id="caught">
+      <div class="ghost glow pop">
+        <img src="/ghost-caught.svg" alt="">
+        <span class="spark">✦</span>
+        <span class="spark">✦</span>
+        <span class="spark">✦</span>
+        <span class="spark">✦</span>
+        <span class="spark">✦</span>
+        <span class="spark">✦</span>
+      </div>
+      <h2 class="msg msg-xl">You got me!!</h2>
+    </section>
+
     <section class="offline" id="offline" aria-live="assertive">
       <p>Detector disconnected, reconnecting…</p>
     </section>
