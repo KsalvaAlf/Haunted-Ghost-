@@ -114,13 +114,15 @@ function handleState(data) {
     showMessage("You won't get me this time");
     newGameRequested = true;
     sendToBoard("new_game");
-  } else if (data.phase === "playing" && !handIsValid) {
+  } else if (data.phase === "playing" && data.valid === false) {
     const tauntMessageIsVisible =
       message.textContent === "Haha better luck next time" &&
       message.classList.contains("is-visible");
     if (!tauntMessageIsVisible) {
       showMessage("No hand detected");
     }
+  } else if (data.valid === true && message.textContent === "No hand detected") {
+    showMessage("");
   }
 }
 
@@ -141,7 +143,9 @@ function handleEvent(name) {
     showMessage("");
     startRoundTimer();
   } else if (name === "no_hand") {
-    showMessage("No hand detected");
+    if (currentPhase === "playing" && !handIsValid) {
+      showMessage("No hand detected");
+    }
   } else if (name === "taunt") {
     showMessage("Haha better luck next time", MESSAGE_DURATION_MS);
     startRoundTimer();
@@ -174,10 +178,10 @@ function handleEvent(name) {
   }
 }
 
-function markConnected() {
+function scheduleDisconnectTimer() {
   window.clearTimeout(connectionWatchdog);
-  scene.classList.remove("is-offline");
   connectionWatchdog = window.setTimeout(() => {
+    connectionWatchdog = null;
     scene.classList.add("is-offline");
     if (socket && socket.readyState !== WebSocket.CLOSED) {
       socket.close();
@@ -185,13 +189,20 @@ function markConnected() {
   }, CONNECTION_TIMEOUT_MS);
 }
 
+function receivedMessage() {
+  scene.classList.remove("is-offline");
+  scheduleDisconnectTimer();
+}
+
 function connect() {
   window.clearTimeout(reconnectTimer);
-  socket = new WebSocket(`ws://${window.location.host}/ws`);
+  if (connectionWatchdog === null) {
+    scheduleDisconnectTimer();
+  }
+  socket = new WebSocket("ws://" + location.host + "/ws");
 
-  socket.addEventListener("open", markConnected);
   socket.addEventListener("message", (event) => {
-    markConnected();
+    receivedMessage();
     try {
       const data = JSON.parse(event.data);
       if (data.type === "state") {
@@ -204,8 +215,9 @@ function connect() {
     }
   });
   socket.addEventListener("close", () => {
-    window.clearTimeout(connectionWatchdog);
-    scene.classList.add("is-offline");
+    if (connectionWatchdog === null) {
+      scheduleDisconnectTimer();
+    }
     reconnectTimer = window.setTimeout(connect, RECONNECT_DELAY_MS);
   });
   socket.addEventListener("error", () => {
@@ -214,10 +226,6 @@ function connect() {
 }
 
 setGhostSpot(ghostSpot);
-connectionWatchdog = window.setTimeout(() => {
-  scene.classList.add("is-offline");
-  if (socket && socket.readyState !== WebSocket.CLOSED) {
-    socket.close();
-  }
-}, CONNECTION_TIMEOUT_MS);
+connectionWatchdog = null;
+scheduleDisconnectTimer();
 connect();

@@ -4,10 +4,16 @@
   Wiring (breadboard uses the ESP32 3.3V and GND rails; nothing uses 5V):
   - ESP32 3.3V -> far-right + rail; ESP32 GND -> far-right - rail
   - HC-SR04: Vcc -> + rail, Gnd -> - rail, Trig -> GPIO 13, Echo -> GPIO 14
+  - AM312 motion sensor: VCC -> + rail, GND -> - rail, OUT -> GPIO 33
   - Passive buzzer module: S -> GPIO 2, middle -> + rail, minus -> - rail
-  - Common-cathode RGB LED: Red -> GPIO 32, Green -> GPIO 15, Blue -> GPIO 33
+  - Common-cathode RGB LED: Red -> GPIO 32, Green -> GPIO 12, Blue -> GPIO 15
     One 220 ohm resistor connects the LED's longest/common leg to the - rail.
   - The camera is attached but is not used by this project.
+
+  Game flow:
+  - The game starts when the motion sensor confirms a person.
+  - The game stops when the motion sensor confirms that nobody is there
+    (LOW for 5 s), but never in the middle of a hunt round.
 */
 
 #include <Arduino.h>
@@ -19,10 +25,11 @@
 // Keep every hardware pin and game threshold together for easy adjustment.
 constexpr uint8_t TRIG_PIN = 13;
 constexpr uint8_t ECHO_PIN = 14;
+constexpr uint8_t MOTION_PIN = 33;
 constexpr uint8_t BUZZER_PIN = 2;
 constexpr uint8_t RED_LED_PIN = 32;
-constexpr uint8_t GREEN_LED_PIN = 15;
-constexpr uint8_t BLUE_LED_PIN = 33;
+constexpr uint8_t GREEN_LED_PIN = 12;
+constexpr uint8_t BLUE_LED_PIN = 15;
 
 constexpr float MIN_HAND_DISTANCE_CM = 5.0f;
 constexpr float MAX_HAND_DISTANCE_CM = 45.0f;
@@ -33,15 +40,21 @@ constexpr float CAUGHT_GAP_CM = 2.0f;
 constexpr float MAX_GAME_GAP_CM = MAX_HAND_DISTANCE_CM - MIN_GHOST_DISTANCE_CM;
 constexpr float SOUND_SPEED_CM_PER_MICROSECOND = 0.0343f;
 
+// The hand counts as gone only after this many bad distance readings in a row.
+constexpr uint8_t BAD_READINGS_BEFORE_HAND_GONE = 3;
+
 constexpr unsigned long SENSOR_INTERVAL_MS = 100;
 constexpr unsigned long STATUS_INTERVAL_MS = 200;
-constexpr unsigned long DISTANCE_LOG_INTERVAL_MS = 1000;
+constexpr unsigned long SERIAL_STATUS_INTERVAL_MS = 500;
 constexpr unsigned long ECHO_TIMEOUT_US = 30000;
 constexpr unsigned long INTRO_DURATION_MS = 2000;
 constexpr unsigned long CAUGHT_HOLD_MS = 2000;
-constexpr unsigned long NO_HAND_RESET_MS = 5000;
+constexpr unsigned long MOTION_CONFIRM_HIGH_MS = 200;
+constexpr unsigned long NOBODY_CONFIRM_LOW_MS = 5000;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 constexpr unsigned long WIFI_BLINK_INTERVAL_MS = 300;
+constexpr unsigned long STARTUP_TEST_STEP_MS = 300;
+constexpr unsigned long STARTUP_BEEP_FREQUENCY_HZ = 1000;
 constexpr unsigned long BEEP_ON_DURATION_MS = 55;
 constexpr unsigned long CLOSE_BEEP_INTERVAL_MS = 100;
 constexpr unsigned long FAR_BEEP_INTERVAL_MS = 1000;
@@ -65,7 +78,7 @@ AsyncWebServer server(80);
 AsyncWebSocket websocket("/ws");
 
 enum class GamePhase {
-  WaitingForHand,
+  WaitingForPlayer,
   Intro,
   Playing,
   PostCatch
@@ -78,25 +91,32 @@ enum class SoundSequence {
   Taunt
 };
 
-GamePhase phase = GamePhase::WaitingForHand;
+GamePhase phase = GamePhase::WaitingForPlayer;
 SoundSequence soundSequence = SoundSequence::None;
 float lastGoodHandCm = 0.0f;
+float lastRawDistanceCm = -1.0f;
 float currentGapCm = 0.0f;
 float ghostSpotCm = 25.0f;
-bool currentReadingValid = false;
+bool handPresent = false;
 bool haveCurrentGap = false;
+bool haveDistanceReading = false;
+uint8_t badReadingsInARow = 0;
+
+// Motion sensor state: the raw pin level and the filtered "somebody is here" result.
+bool motionPinWasHigh = false;
+unsigned long motionPinChangedAt = 0;
+bool personPresent = false;
 
 unsigned long lastSensorReadAt = 0;
 unsigned long lastStateSentAt = 0;
+unsigned long lastSerialStatusAt = 0;
 unsigned long phaseStartedAt = 0;
 unsigned long caughtStartedAt = 0;
-unsigned long noHandStartedAt = 0;
 unsigned long nextBeepAt = 0;
 unsigned long beepStartedAt = 0;
 unsigned long nextWifiBlinkAt = 0;
 unsigned long nextWifiRetryAt = 0;
 unsigned long soundStepAt = 0;
-unsigned long lastDistanceLogAt = 0;
 unsigned long nextCaughtLedStepAt = 0;
 size_t soundNoteIndex = 0;
 uint8_t caughtBlinksCompleted = 0;
@@ -125,18 +145,44 @@ void silenceBuzzer() {
   beepIsOn = false;
 }
 
-const char *phaseName() {
-  switch (phase) {
+const char *phaseName(GamePhase value) {
+  switch (value) {
     case GamePhase::Intro:
       return "intro";
     case GamePhase::Playing:
       return "playing";
     case GamePhase::PostCatch:
       return "post_catch";
-    case GamePhase::WaitingForHand:
+    case GamePhase::WaitingForPlayer:
     default:
       return "waiting";
   }
+}
+
+const char *soundName(SoundSequence value) {
+  switch (value) {
+    case SoundSequence::Victory:
+      return "victory";
+    case SoundSequence::NewGame:
+      return "new game";
+    case SoundSequence::Taunt:
+      return "taunt";
+    case SoundSequence::None:
+    default:
+      return "none";
+  }
+}
+
+// Every phase change goes through here so that each one is printed to Serial.
+void setPhase(GamePhase newPhase, unsigned long now) {
+  if (newPhase != phase) {
+    Serial.print("Phase: ");
+    Serial.print(phaseName(phase));
+    Serial.print(" -> ");
+    Serial.println(phaseName(newPhase));
+  }
+  phase = newPhase;
+  phaseStartedAt = now;
 }
 
 // Send the latest sensor/game snapshot to one new browser or every open browser.
@@ -146,13 +192,13 @@ void sendStateTo(AsyncWebSocketClient *client) {
     snprintf(payload, sizeof(payload),
              "{\"type\":\"state\",\"phase\":\"%s\",\"valid\":%s,"
              "\"hand\":%.1f,\"gap\":%.1f,\"spot\":%.1f}",
-             phaseName(), currentReadingValid ? "true" : "false",
+             phaseName(phase), handPresent ? "true" : "false",
              lastGoodHandCm, currentGapCm, ghostSpotCm);
   } else {
     snprintf(payload, sizeof(payload),
              "{\"type\":\"state\",\"phase\":\"%s\",\"valid\":%s,"
              "\"hand\":%.1f,\"gap\":null,\"spot\":%.1f}",
-             phaseName(), currentReadingValid ? "true" : "false",
+             phaseName(phase), handPresent ? "true" : "false",
              lastGoodHandCm, ghostSpotCm);
   }
   if (client != nullptr) {
@@ -183,6 +229,8 @@ void beginSoundSequence(SoundSequence sequence) {
   soundNoteIndex = 0;
   soundNoteIsOn = false;
   soundStepAt = millis();
+  Serial.print("Tune start: ");
+  Serial.println(soundName(sequence));
   if (sequence == SoundSequence::Taunt) {
     setLed(false, true, false);
   }
@@ -266,13 +314,26 @@ void serviceCaughtLedBlink(unsigned long now) {
 }
 
 void resetPlayingState() {
-  phase = GamePhase::Playing;
-  phaseStartedAt = millis();
+  setPhase(GamePhase::Playing, millis());
   caughtStartedAt = 0;
   haveCurrentGap = false;
   nextBeepAt = phaseStartedAt;
   silenceBuzzer();
   setLed(false, false, false);
+}
+
+// Return to the waiting phase with the buzzer quiet and the LED off.
+void stopGame(unsigned long now) {
+  setPhase(GamePhase::WaitingForPlayer, now);
+  soundSequence = SoundSequence::None;
+  soundNoteIsOn = false;
+  caughtBlinkIsActive = false;
+  caughtStartedAt = 0;
+  postCatchPromptSent = false;
+  haveCurrentGap = false;
+  silenceBuzzer();
+  setLed(false, false, false);
+  sendEvent("game_stops");
 }
 
 // Browser commands are small text messages; taunt includes the page's new ghost spot.
@@ -402,6 +463,45 @@ bool startAccessPoint() {
   return false;
 }
 
+// Startup test: one beep, then red, green and blue, so every output can be checked.
+void runStartupTest() {
+  Serial.println("Startup test: beep, then red, green, blue.");
+  Serial.print("Beep start: startup test, ");
+  Serial.print(STARTUP_BEEP_FREQUENCY_HZ);
+  Serial.println(" Hz");
+  tone(BUZZER_PIN, STARTUP_BEEP_FREQUENCY_HZ);
+  delay(STARTUP_TEST_STEP_MS);
+  noTone(BUZZER_PIN);
+
+  setLed(true, false, false);
+  delay(STARTUP_TEST_STEP_MS);
+  setLed(false, true, false);
+  delay(STARTUP_TEST_STEP_MS);
+  setLed(false, false, true);
+  delay(STARTUP_TEST_STEP_MS);
+  setLed(false, false, false);
+  Serial.println("Startup test complete.");
+}
+
+// AM312 filter: motion counts after 200 ms of HIGH; nobody counts after 5 s of LOW.
+void updateMotionSensor(unsigned long now) {
+  const bool pinIsHigh = digitalRead(MOTION_PIN) == HIGH;
+  if (pinIsHigh != motionPinWasHigh) {
+    motionPinWasHigh = pinIsHigh;
+    motionPinChangedAt = now;
+  }
+
+  const unsigned long timeAtThisLevel = now - motionPinChangedAt;
+  if (!personPresent && pinIsHigh && timeAtThisLevel >= MOTION_CONFIRM_HIGH_MS) {
+    personPresent = true;
+    Serial.println("Motion: yes");
+  } else if (personPresent && !pinIsHigh &&
+             timeAtThisLevel >= NOBODY_CONFIRM_LOW_MS) {
+    personPresent = false;
+    Serial.println("Motion: no (nobody here)");
+  }
+}
+
 // Trigger the ultrasonic module, then convert the echo pulse into centimetres.
 float readDistanceCm() {
   digitalWrite(TRIG_PIN, LOW);
@@ -417,33 +517,44 @@ float readDistanceCm() {
   return (static_cast<float>(echoTime) * SOUND_SPEED_CM_PER_MICROSECOND) / 2.0f;
 }
 
+// One bad reading keeps the last good one; three bad readings in a row mean the hand is gone.
+void updateHandFromDistance(float measuredDistance) {
+  lastRawDistanceCm = measuredDistance;
+  haveDistanceReading = true;
+
+  const bool readingIsGood = measuredDistance >= MIN_HAND_DISTANCE_CM &&
+                             measuredDistance <= MAX_HAND_DISTANCE_CM;
+  if (readingIsGood) {
+    badReadingsInARow = 0;
+    lastGoodHandCm = measuredDistance;
+    handPresent = true;
+    return;
+  }
+
+  if (badReadingsInARow < BAD_READINGS_BEFORE_HAND_GONE) {
+    ++badReadingsInARow;
+  }
+  if (badReadingsInARow >= BAD_READINGS_BEFORE_HAND_GONE) {
+    handPresent = false;
+  }
+}
+
 // This state machine moves through waiting, introduction, play, and post-catch.
 void readSensorAndUpdateGame(unsigned long now) {
-  const float measuredDistance = readDistanceCm();
-  if (now - lastDistanceLogAt >= DISTANCE_LOG_INTERVAL_MS) {
-    lastDistanceLogAt = now;
-    Serial.print("Distance: ");
-    if (measuredDistance < 0.0f) {
-      Serial.println("no echo");
-    } else {
-      Serial.print(measuredDistance, 1);
-      Serial.println(" cm");
-    }
-  }
+  updateHandFromDistance(readDistanceCm());
 
-  currentReadingValid = measuredDistance >= MIN_HAND_DISTANCE_CM &&
-                        measuredDistance <= MAX_HAND_DISTANCE_CM;
-
-  if (currentReadingValid) {
-    lastGoodHandCm = measuredDistance;
-  }
-
-  if (phase == GamePhase::WaitingForHand) {
-    if (currentReadingValid) {
-      phase = GamePhase::Intro;
-      phaseStartedAt = now;
+  if (phase == GamePhase::WaitingForPlayer) {
+    if (personPresent) {
+      setPhase(GamePhase::Intro, now);
       sendEvent("intro");
     }
+    return;
+  }
+
+  // The game stops when the motion sensor confirms nobody is here, but never in the
+  // middle of a hunt round: during Playing the stop waits until the round ends.
+  if (!personPresent && phase != GamePhase::Playing) {
+    stopGame(now);
     return;
   }
 
@@ -457,7 +568,7 @@ void readSensorAndUpdateGame(unsigned long now) {
   }
 
   if (phase == GamePhase::Playing) {
-    if (!currentReadingValid) {
+    if (!handPresent) {
       currentGapCm = 0.0f;
       haveCurrentGap = false;
       caughtStartedAt = 0;
@@ -480,11 +591,9 @@ void readSensorAndUpdateGame(unsigned long now) {
         sendEvent("caught");
         beginSoundSequence(SoundSequence::Victory);
         startCaughtLedBlink();
-        phase = GamePhase::PostCatch;
-        phaseStartedAt = millis();
-        noHandStartedAt = 0;
+        setPhase(GamePhase::PostCatch, millis());
         postCatchPromptSent = false;
-        currentReadingValid = false;
+        handPresent = false;
         haveCurrentGap = false;
         sendEvent("caught_ready");
         return;
@@ -497,21 +606,9 @@ void readSensorAndUpdateGame(unsigned long now) {
   }
 
   if (phase == GamePhase::PostCatch) {
-    if (currentReadingValid) {
-      noHandStartedAt = 0;
-      if (!postCatchPromptSent) {
-        postCatchPromptSent = true;
-        sendEvent("new_game_prompt");
-      }
-    } else {
-      if (noHandStartedAt == 0) {
-        noHandStartedAt = now;
-      } else if (now - noHandStartedAt >= NO_HAND_RESET_MS) {
-        phase = GamePhase::WaitingForHand;
-        postCatchPromptSent = false;
-        noHandStartedAt = 0;
-        sendEvent("game_stops");
-      }
+    if (handPresent && !postCatchPromptSent) {
+      postCatchPromptSent = true;
+      sendEvent("new_game_prompt");
     }
   }
 }
@@ -524,8 +621,7 @@ void updatePlayingIndicators(unsigned long now) {
     setLed(false, true, false);
     return;
   }
-  if (soundSequence != SoundSequence::None ||
-      !currentReadingValid || !haveCurrentGap) {
+  if (soundSequence != SoundSequence::None || !handPresent || !haveCurrentGap) {
     return;
   }
 
@@ -548,7 +644,46 @@ void updatePlayingIndicators(unsigned long now) {
     beepIsOn = true;
     beepStartedAt = now;
     nextBeepAt = now + beepInterval;
+    Serial.print("Beep start: ");
+    Serial.print(frequency);
+    Serial.println(" Hz");
   }
+}
+
+// Print motion and distance twice a second so the sensors can be checked on Serial.
+void printSerialStatus(unsigned long now) {
+  if (now - lastSerialStatusAt < SERIAL_STATUS_INTERVAL_MS) {
+    return;
+  }
+  lastSerialStatusAt = now;
+
+  Serial.print("Motion: ");
+  Serial.print(personPresent ? "yes" : "no");
+  Serial.print(" | Distance: ");
+  if (!haveDistanceReading) {
+    Serial.print("not read yet");
+  } else if (lastRawDistanceCm < 0.0f) {
+    Serial.print("no echo");
+  } else {
+    Serial.print(lastRawDistanceCm, 1);
+    Serial.print(" cm");
+  }
+  Serial.print(" | Hand: ");
+  if (handPresent) {
+    Serial.print(lastGoodHandCm, 1);
+    Serial.print(" cm");
+    if (badReadingsInARow > 0) {
+      Serial.print(" (kept, bad ");
+      Serial.print(badReadingsInARow);
+      Serial.print("/");
+      Serial.print(BAD_READINGS_BEFORE_HAND_GONE);
+      Serial.print(")");
+    }
+  } else {
+    Serial.print("gone");
+  }
+  Serial.print(" | Phase: ");
+  Serial.println(phaseName(phase));
 }
 
 // A failed access point is shown with a red blink and retried on a timer.
@@ -572,6 +707,7 @@ void setup() {
 
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+  pinMode(MOTION_PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(RED_LED_PIN, OUTPUT);
   pinMode(GREEN_LED_PIN, OUTPUT);
@@ -579,9 +715,10 @@ void setup() {
   setLed(false, false, false);
   silenceBuzzer();
 
-  tone(BUZZER_PIN, 1000);  // Startup test beep confirms the buzzer wiring.
-  delay(300);
-  noTone(BUZZER_PIN);
+  runStartupTest();
+
+  motionPinWasHigh = digitalRead(MOTION_PIN) == HIGH;
+  motionPinChangedAt = millis();
 
   randomSeed(esp_random());
   littleFsReady = LittleFS.begin(true);
@@ -596,6 +733,7 @@ void setup() {
 void loop() {
   const unsigned long now = millis();
   updateWifiRetry(now);
+  updateMotionSensor(now);
   servicePendingCommands();
 
   if (accessPointReady && now - lastSensorReadAt >= SENSOR_INTERVAL_MS) {
@@ -607,6 +745,7 @@ void loop() {
   serviceSoundSequence(currentTime);
   serviceCaughtLedBlink(currentTime);
   updatePlayingIndicators(currentTime);
+  printSerialStatus(currentTime);
 
   if (!accessPointReady) {
     silenceBuzzer();
